@@ -1,0 +1,14 @@
+Traceback (most recent call last):
+  File "C:\Users\HimanshuShukla\MMM-System\debug_agent.py", line 11, in <module>
+    from agents.mmm_orchestrator import run_agentic_mmm_analysis
+  File "C:\Users\HimanshuShukla\MMM-System\agents\mmm_orchestrator.py", line 18, in <module>
+    from database.models import db, Company, Campaign, Channel, CampaignData, MMMModel
+  File "C:\Users\HimanshuShukla\MMM-System\database\models.py", line 455, in <module>
+    db = DatabaseManager()
+         ^^^^^^^^^^^^^^^^^
+  File "C:\Users\HimanshuShukla\MMM-System\database\models.py", line 226, in __init__
+    print(f"\U0001f539 Resolved Database URL: {database_url}")
+  File "C:\Users\HimanshuShukla\AppData\Local\Programs\Python\Python311\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode character '\U0001f539' in position 0: character maps to <undefined>

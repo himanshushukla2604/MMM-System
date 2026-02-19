@@ -24,7 +24,7 @@ sys.path.append('..')
 from database.models import db, Company, Campaign, Channel, CampaignData, MMMModel
 from agents.mmm_orchestrator import run_agentic_mmm_analysis
 
-print(f"🔹 API STARTUP - DB URL: {db.engine.url}")
+print(f"API STARTUP - DB URL: {db.engine.url}")
 
 app = FastAPI(
     title="Agentic MMM System API",
@@ -204,48 +204,50 @@ async def list_channels():
 # DATA UPLOAD
 # ============================================================================
 
-@app.post("/api/upload/csv")
-async def upload_csv(
+from database.models import db, Company, Campaign, Channel, CampaignData, MMMModel, DailyTarget
+
+# ... (imports remain)
+
+# ============================================================================
+# DATA UPLOAD
+# ============================================================================
+
+@app.post("/api/upload/media")
+async def upload_media_data(
     file: UploadFile = File(...),
-    campaign_id: Optional[int] = None,
     company_id: Optional[int] = None
 ):
-    """Upload campaign data from CSV"""
+    """Upload MEdia Data (Dataset 1): date, channel, spend, impressions, clicks"""
     try:
         session = db.get_session()
         try:
-            # Handle campaign resolution
-            if campaign_id is None:
-                if company_id is None:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Either campaign_id or company_id is required"
-                    )
-                
-                # Check for existing campaign or create default
-                campaign = session.query(Campaign).filter_by(
+            if company_id is None:
+                raise HTTPException(status_code=400, detail="company_id is required")
+            
+            # Check for existing campaign or create default
+            campaign = session.query(Campaign).filter_by(
+                company_id=company_id, 
+                name="Default Campaign"
+            ).first()
+            
+            if not campaign:
+                campaign = Campaign(
                     company_id=company_id, 
-                    name="Default Campaign"
-                ).first()
-                
-                if not campaign:
-                    campaign = Campaign(
-                        company_id=company_id, 
-                        name="Default Campaign",
-                        description="Auto-created by upload"
-                    )
-                    session.add(campaign)
-                    session.commit()
-                    session.refresh(campaign)
-                
-                campaign_id = campaign.id
+                    name="Default Campaign",
+                    description="Auto-created by upload"
+                )
+                session.add(campaign)
+                session.commit()
+                session.refresh(campaign)
+            
+            campaign_id = campaign.id
             
             # Read CSV
             contents = await file.read()
             df = pd.read_csv(io.BytesIO(contents))
             
             # Validate columns
-            required_cols = ['date', 'channel', 'spend', 'conversions']
+            required_cols = ['date', 'channel', 'spend']
             missing_cols = [col for col in required_cols if col not in df.columns]
             if missing_cols:
                 raise HTTPException(
@@ -272,7 +274,7 @@ async def upload_csv(
                     print(f"  ✨ Auto-creating new channel: {channel_name}")
                     new_channel = Channel(
                         name=channel_name,
-                        channel_type='digital',  # Default assumption
+                        channel_type='digital',
                         has_impressions=True,
                         has_clicks=True
                     )
@@ -281,7 +283,6 @@ async def upload_csv(
             
             if new_channels_created:
                 session.commit()
-                # Refresh map
                 existing_channels = session.query(Channel).all()
                 channel_map = {c.name: c.id for c in existing_channels}
 
@@ -289,9 +290,7 @@ async def upload_csv(
             records = []
             for _, row in df.iterrows():
                 channel_name = row['channel']
-                # Channel is guaranteed to be in map now
                 if channel_name not in channel_map:
-                     # This should theoretically not happen after auto-creation
                      continue
                 
                 records.append({
@@ -301,30 +300,63 @@ async def upload_csv(
                     'spend': float(row['spend']),
                     'impressions': float(row.get('impressions', 0)),
                     'clicks': float(row.get('clicks', 0)),
-                    'conversions': float(row['conversions'])
+                    'conversions': 0.0 # Not used in media data
                 })
             
-            # Use DB manager for bulk insert
-            # We need to close our local session first or reuse it differently, 
-            # but bulk_insert_campaign_data opens its own session.
-            # To avoid conflict, we'll just use our session for everything?
-            # Or just pass the IDs.
-            # db.bulk_insert_campaign_data uses its own session.
-            pass
+            inserted = db.bulk_insert_campaign_data(records)
+            
+            return {
+                "success": True,
+                "message": f"Uploaded {inserted} media rows",
+                "rows": inserted
+            }
 
         finally:
             session.close()
+            
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
 
-        # Perform bulk insert
-        inserted = db.bulk_insert_campaign_data(records)
+@app.post("/api/upload/target")
+async def upload_target_data(
+    file: UploadFile = File(...),
+    company_id: Optional[int] = None
+):
+    """Upload Target Data (Dataset 2): date, conversions"""
+    try:
+        if company_id is None:
+            raise HTTPException(status_code=400, detail="company_id is required")
+            
+        # Read CSV
+        contents = await file.read()
+        df = pd.read_csv(io.BytesIO(contents))
+        
+        # Validate columns
+        required_cols = ['date', 'conversions']
+        missing_cols = [col for col in required_cols if col not in df.columns]
+        if missing_cols:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Missing required columns: {missing_cols}"
+            )
+            
+        records = []
+        for _, row in df.iterrows():
+            records.append({
+                'company_id': company_id,
+                'date': str(row['date']),
+                'conversions': float(row['conversions'])
+            })
+            
+        inserted = db.bulk_insert_daily_targets(records)
         
         return {
             "success": True,
-            "message": f"Uploaded {inserted} rows",
-            "campaign_id": campaign_id,
+            "message": f"Uploaded {inserted} target rows",
             "rows": inserted
         }
-        
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -333,6 +365,9 @@ async def upload_csv(
 # ============================================================================
 # AGENTIC MMM ANALYSIS
 # ============================================================================
+
+class RunAgenticMMMRequest(BaseModel):
+    company_id: int
 
 @app.post("/api/mmm/run-agentic")
 async def run_agentic_mmm(request: RunAgenticMMMRequest):
@@ -358,7 +393,7 @@ async def run_agentic_mmm(request: RunAgenticMMMRequest):
                 detail="No data found for company. Upload campaign data first."
             )
         
-        print(f"\n🚀 Starting Agentic MMM for company {company_id}")
+        print(f"REQUEST RECEIVED: Running Agentic MMM for company {company_id}")
         
         # Run agentic workflow
         result = await run_agentic_mmm_analysis(company_id)
@@ -403,84 +438,48 @@ async def run_agentic_mmm(request: RunAgenticMMMRequest):
 
 @app.get("/api/mmm/results/{company_id}")
 async def get_mmm_results(company_id: int):
-    """Get latest MMM results for company"""
+    """Get latest MMM analysis results"""
     session = db.get_session()
     try:
         model = session.query(MMMModel).filter_by(
             company_id=company_id,
             is_active=True
-        ).order_by(MMMModel.trained_at.desc()).first()
+        ).order_by(MMMModel.id.desc()).first()
         
         if not model:
-            raise HTTPException(
-                status_code=404,
-                detail="No MMM model found. Run analysis first."
-            )
-        
+            return {
+                "success": False,
+                "message": "No active MMM model found"
+            }
+            
         return {
             "success": True,
             "model": {
                 "id": model.id,
                 "model_name": model.model_name,
-                "trained_at": model.trained_at.isoformat(),
-                "selected_by": model.selected_by,
-                "performance": {
-                    "r2_score": model.r2_score,
-                    "rmse": model.rmse,
-                    "mape": model.mape
-                },
-                "attribution": model.attribution,
+                "r2_score": model.r2_score,
+                "rmse": model.rmse,
+                "mape": model.mape,
                 "roi_metrics": model.roi_metrics,
-                "coefficients": model.coefficients,
-                "selection": {
-                    "reason": json.loads(model.selection_reason).get('reasoning') if model.selection_reason and model.selection_reason.startswith('{') else model.selection_reason or "Automated selection"
-                }
+                "attribution": model.attribution,
+                "selection_reason": model.selection_reason
             }
         }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
     finally:
         session.close()
-
-@app.get("/api/mmm/history/{company_id}")
-async def get_mmm_history(company_id: int):
-    """Get all MMM models for company"""
-    session = db.get_session()
-    try:
-        models = session.query(MMMModel).filter_by(
-            company_id=company_id
-        ).order_by(MMMModel.trained_at.desc()).all()
-        
-        return {
-            "success": True,
-            "count": len(models),
-            "models": [
-                {
-                    "id": m.id,
-                    "model_name": m.model_name,
-                    "trained_at": m.trained_at.isoformat(),
-                    "r2_score": m.r2_score,
-                    "selected_by": m.selected_by,
-                    "is_active": m.is_active
-                }
-                for m in models
-            ]
-        }
-    finally:
-        session.close()
-
-# ============================================================================
-# ANALYTICS
 # ============================================================================
 @app.get("/api/analytics/summary/{company_id}")
 async def get_analytics_summary(company_id: int):
-    """Get analytics summary - FIXED VERSION"""
+    """Get analytics summary - Updated for Split Architecture"""
     session = db.get_session()
     try:
         from sqlalchemy import func
         
-        # Get totals with proper null handling
-        totals = session.query(
+        # 1. Get Total Spend/Imps/Clicks from CampaignData
+        media_totals = session.query(
             func.sum(CampaignData.spend).label('total_spend'),
-            func.sum(CampaignData.conversions).label('total_conversions'),
             func.sum(CampaignData.impressions).label('total_impressions'),
             func.sum(CampaignData.clicks).label('total_clicks'),
             func.count(CampaignData.id).label('data_points')
@@ -490,21 +489,28 @@ async def get_analytics_summary(company_id: int):
             Campaign.company_id == company_id
         ).first()
         
-        # Handle None values properly
-        total_spend = float(totals.total_spend) if totals.total_spend is not None else 0.0
-        total_conversions = float(totals.total_conversions) if totals.total_conversions is not None else 0.0
-        total_impressions = float(totals.total_impressions) if totals.total_impressions is not None else 0.0
-        total_clicks = float(totals.total_clicks) if totals.total_clicks is not None else 0.0
-        data_points = totals.data_points if totals.data_points is not None else 0
+        # 2. Get Total Conversions from DailyTarget
+        target_totals = session.query(
+            func.sum(DailyTarget.conversions).label('total_conversions')
+        ).filter(
+            DailyTarget.company_id == company_id
+        ).first()
         
-        # Calculate ROI safely
+        # Handle None values
+        total_spend = float(media_totals.total_spend) if media_totals and media_totals.total_spend is not None else 0.0
+        total_impressions = float(media_totals.total_impressions) if media_totals and media_totals.total_impressions is not None else 0.0
+        total_clicks = float(media_totals.total_clicks) if media_totals and media_totals.total_clicks is not None else 0.0
+        data_points = media_totals.data_points if media_totals and media_totals.data_points is not None else 0
+        
+        total_conversions = float(target_totals.total_conversions) if target_totals and target_totals.total_conversions is not None else 0.0
+        
+        # Calculate ROI
         overall_roi = (total_conversions / total_spend) if total_spend > 0 else 0.0
         
-        # Get channel breakdown
+        # 3. Channel Breakdown (Spend/Imps/Clicks only)
         channel_stats = session.query(
             Channel.name,
             func.sum(CampaignData.spend).label('spend'),
-            func.sum(CampaignData.conversions).label('conversions'),
             func.sum(CampaignData.impressions).label('impressions'),
             func.sum(CampaignData.clicks).label('clicks')
         ).join(
@@ -517,23 +523,69 @@ async def get_analytics_summary(company_id: int):
             Channel.name
         ).all()
         
-        # Handle channel stats with null checks
         channel_breakdown = []
         for c in channel_stats:
             spend = float(c.spend) if c.spend is not None else 0.0
-            conversions = float(c.conversions) if c.conversions is not None else 0.0
             impressions = float(c.impressions) if c.impressions is not None else 0.0
             clicks = float(c.clicks) if c.clicks is not None else 0.0
-            roi = (conversions / spend) if spend > 0 else 0.0
+            
+            # ROI at channel level is now unknown directly
+            # We can only show attributed ROI *after* modeling
+            # For raw analytics, we can only show spend
             
             channel_breakdown.append({
                 "channel": c.name,
                 "spend": spend,
-                "conversions": conversions,
+                "conversions": 0, # Not available in raw data anymore
                 "impressions": impressions,
                 "clicks": clicks,
-                "roi": roi
+                "roi": 0 # Not available
             })
+            
+        # 4. Monthly Trends (Spend vs Conversions)
+        # Use simple string slicing for YYYY-MM aggregation since date is stored as string YYYY-MM-DD
+        
+        # Monthly Spend
+        monthly_spend_query = session.query(
+            func.substr(CampaignData.date, 1, 7).label('month'),
+            func.sum(CampaignData.spend).label('spend')
+        ).join(
+            Campaign, CampaignData.campaign_id == Campaign.id
+        ).filter(
+            Campaign.company_id == company_id
+        ).group_by(
+            func.substr(CampaignData.date, 1, 7)
+        ).all()
+        
+        # Monthly Conversions
+        monthly_conv_query = session.query(
+            func.substr(DailyTarget.date, 1, 7).label('month'),
+            func.sum(DailyTarget.conversions).label('conversions')
+        ).filter(
+            DailyTarget.company_id == company_id
+        ).group_by(
+            func.substr(DailyTarget.date, 1, 7)
+        ).all()
+        
+        # Merge into a dictionary
+        monthly_data = {}
+        
+        for m in monthly_spend_query:
+            month = m.month
+            if month not in monthly_data: monthly_data[month] = {'spend': 0, 'conversions': 0}
+            monthly_data[month]['spend'] = float(m.spend) if m.spend else 0.0
+            
+        for m in monthly_conv_query:
+            month = m.month
+            if month not in monthly_data: monthly_data[month] = {'spend': 0, 'conversions': 0}
+            monthly_data[month]['conversions'] = float(m.conversions) if m.conversions else 0.0
+            
+        # Convert to list and sort
+        monthly_trends = [
+            {'month': k, 'spend': v['spend'], 'conversions': v['conversions']}
+            for k, v in monthly_data.items()
+        ]
+        monthly_trends.sort(key=lambda x: x['month'])
         
         return {
             "success": True,
@@ -544,7 +596,8 @@ async def get_analytics_summary(company_id: int):
                 "total_clicks": total_clicks,
                 "overall_roi": overall_roi,
                 "data_points": data_points,
-                "channel_breakdown": channel_breakdown
+                "channel_breakdown": channel_breakdown,
+                "monthly_trends": monthly_trends
             }
         }
     except Exception as e:

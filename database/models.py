@@ -178,6 +178,23 @@ class DriftReport(Base):
     def __repr__(self):
         return f"<DriftReport(id={self.id}, severity='{self.severity}')>"
 
+class DailyTarget(Base):
+    """Daily aggregated target variable (e.g., total conversions)"""
+    __tablename__ = "daily_targets"
+    
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    company_id = Column(Integer, ForeignKey("companies.id"), nullable=False)
+    date = Column(String(50), nullable=False)
+    conversions = Column(Float, default=0.0)
+    
+    # Indexes
+    __table_args__ = (
+        Index('idx_target_date', 'company_id', 'date', unique=True),
+    )
+    
+    def __repr__(self):
+        return f"<DailyTarget(date='{self.date}', conversions={self.conversions})>"
+
 # ============================================================================
 # DATABASE MANAGER
 # ============================================================================
@@ -206,7 +223,7 @@ class DatabaseManager:
                     db_path = os.path.join(project_root, path)
                     
                 database_url = f"sqlite:///{db_path}"
-                print(f"🔹 Resolved Database URL: {database_url}")
+                print(f"Resolved Database URL: {database_url}")
         
         # Default if nothing set
         if database_url is None:
@@ -353,20 +370,48 @@ class DatabaseManager:
         finally:
             session.close()
     
+    def bulk_insert_daily_targets(self, targets: List[Dict[str, Any]]):
+        """Bulk insert daily target data"""
+        session = self.get_session()
+        try:
+            # Upsert logic or just insert (assuming clean slate)
+            for t in targets:
+                # Check if exists
+                existing = session.query(DailyTarget).filter_by(
+                    company_id=t['company_id'],
+                    date=t['date']
+                ).first()
+                
+                if existing:
+                    existing.conversions = t['conversions']
+                else:
+                    new_target = DailyTarget(
+                        company_id=t['company_id'],
+                        date=t['date'],
+                        conversions=t['conversions']
+                    )
+                    session.add(new_target)
+            session.commit()
+            return len(targets)
+        except Exception as e:
+            session.rollback()
+            raise e
+        finally:
+            session.close()
+
     def get_company_aggregate_data(self, company_id: int) -> List[Dict[str, Any]]:
-        """Get aggregated data across all company campaigns"""
+        """Get aggregated data joined with daily targets"""
         session = self.get_session()
         try:
             from sqlalchemy import func
             
-            # Aggregate by date and channel across all campaigns
-            results = session.query(
+            # 1. Get Media Data (Campaign Data aggregated by Date/Channel)
+            media_results = session.query(
                 CampaignData.date,
                 Channel.name.label('channel_name'),
                 func.sum(CampaignData.spend).label('total_spend'),
                 func.sum(CampaignData.impressions).label('total_impressions'),
-                func.sum(CampaignData.clicks).label('total_clicks'),
-                func.sum(CampaignData.conversions).label('total_conversions')
+                func.sum(CampaignData.clicks).label('total_clicks')
             ).join(
                 Campaign, CampaignData.campaign_id == Campaign.id
             ).join(
@@ -375,21 +420,34 @@ class DatabaseManager:
                 Campaign.company_id == company_id
             ).group_by(
                 CampaignData.date, Channel.name
-            ).order_by(
-                CampaignData.date
             ).all()
             
-            return [
-                {
-                    'date': r.date,
+            # 2. Get Target Data (Daily Conversions)
+            targets = session.query(DailyTarget).filter(
+                DailyTarget.company_id == company_id
+            ).all()
+            target_map = {t.date: t.conversions for t in targets}
+            
+            # 3. Join
+            data = []
+            for r in media_results:
+                date = r.date
+                daily_conversion = target_map.get(date, 0.0)
+                
+                data.append({
+                    'date': date,
                     'channel': r.channel_name,
                     'spend': float(r.total_spend) if r.total_spend is not None else 0.0,
                     'impressions': float(r.total_impressions) if r.total_impressions is not None else 0.0,
                     'clicks': float(r.total_clicks) if r.total_clicks is not None else 0.0,
-                    'conversions': float(r.total_conversions) if r.total_conversions is not None else 0.0
-                }
-                for r in results
-            ]
+                    'conversions': 0.0, # Channel-level conversions are unknown/irrelevant for MMM input X
+                    'daily_conversion_target': float(daily_conversion) # This is y
+                })
+            
+            # Sort by date
+            data.sort(key=lambda x: x['date'])
+            
+            return data
         finally:
             session.close()
 

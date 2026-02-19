@@ -16,6 +16,7 @@ from datetime import datetime
 import sys
 sys.path.append('..')
 from database.models import db, Company, Campaign, Channel, CampaignData, MMMModel
+from agents.mmm_models import run_ridge_mmm, run_lasso_mmm, run_xgboost_mmm, run_bayesian_mmm
 
 # ============================================================================
 # STATE DEFINITION
@@ -134,7 +135,7 @@ def simulate_groq_response(prompt: str) -> str:
 
 async def analyze_data_node(state: AgenticMMMState) -> Dict[str, Any]:
     """Agent analyzes data from SQL and creates strategic plan"""
-    print("\n[AGENT STEP 1] 🤖 Analyzing Data from Database...")
+    print("\n[AGENT STEP 1] Analyzing Data from Database...")
     
     company_id = state['company_id']
     
@@ -147,16 +148,22 @@ async def analyze_data_node(state: AgenticMMMState) -> Dict[str, Any]:
     df = pd.DataFrame(data_list)
     
     # Pivot for analysis
+    # Feature Engineering: Use Spend, Impressions, and Clicks
     pivot = df.pivot_table(
         index='date',
         columns='channel',
-        values=['spend', 'impressions', 'clicks', 'conversions'],
+        values=['spend', 'impressions', 'clicks'],  # Multi-metric features
         aggfunc='sum',
         fill_value=0
     )
     
-    # Create comprehensive data summary
+    # Calculate comprehensive data summary
     channels = df['channel'].unique().tolist()
+    
+    # Calculate Total Conversions from Daily Targets (deduplicated by date)
+    daily_conversions = df.groupby('date')['daily_conversion_target'].mean() # Since it's repeated per channel
+    total_conversions = float(daily_conversions.sum())
+    total_spend = float(df['spend'].sum())
     
     summary = {
         'n_rows': len(pivot),
@@ -166,34 +173,35 @@ async def analyze_data_node(state: AgenticMMMState) -> Dict[str, Any]:
             'start': df['date'].min(),
             'end': df['date'].max()
         },
-        'total_spend': float(df['spend'].sum()),
-        'total_conversions': float(df['conversions'].sum()),
-        'overall_roi': float(df['conversions'].sum() / df['spend'].sum()) if df['spend'].sum() > 0 else 0,
+        'total_spend': total_spend,
+        'total_conversions': total_conversions,
+        'overall_roi': float(total_conversions / total_spend) if total_spend > 0 else 0,
         'channel_stats': {}
     }
-    
+
     # Channel-level statistics
     for channel in channels:
         channel_data = df[df['channel'] == channel]
         
-        total_spend = float(channel_data['spend'].sum())
-        total_conv = float(channel_data['conversions'].sum())
-        total_imps = float(channel_data['impressions'].sum()) if 'impressions' in channel_data else 0
-        total_clicks = float(channel_data['clicks'].sum()) if 'clicks' in channel_data else 0
+        c_spend = float(channel_data['spend'].sum())
+        c_imps = float(channel_data['impressions'].sum()) if 'impressions' in channel_data else 0
+        c_clicks = float(channel_data['clicks'].sum()) if 'clicks' in channel_data else 0
         
         summary['channel_stats'][channel] = {
-            'total_spend': total_spend,
-            'total_conversions': total_conv,
-            'total_impressions': total_imps,
-            'total_clicks': total_clicks,
+            'total_spend': c_spend,
+            'total_impressions': c_imps,
+            'total_clicks': c_clicks,
+            'ctr': float(c_clicks / c_imps) if c_imps > 0 else 0,
             'avg_spend': float(channel_data['spend'].mean()),
-            'roi': float(total_conv / total_spend) if total_spend > 0 else 0,
-            'ctr': float(total_clicks / total_imps) if total_imps > 0 else 0,
-            'cvr': float(total_conv / total_clicks) if total_clicks > 0 else 0,
+            'roi': "Unknown (modeled later)",
+            'cvr': "Unknown (modeled later)",
             'correlation_with_others': {}
         }
-        
-        # Calculate correlations (using spend)
+
+    summary['note'] = "Conversions are aggregated at daily level. Channel-level attribution is UNKNOWN before modeling."
+
+    # Calculate correlations (using spend)
+    for channel in channels:
         channel_spend = pivot['spend'][channel].values if 'spend' in pivot and channel in pivot['spend'] else []
         if len(channel_spend) > 1:
             for other_channel in channels:
@@ -203,44 +211,35 @@ async def analyze_data_node(state: AgenticMMMState) -> Dict[str, Any]:
                         corr = np.corrcoef(channel_spend, other_spend)[0, 1]
                         summary['channel_stats'][channel]['correlation_with_others'][other_channel] = float(corr)
     
-    # Call Groq AI to analyze and create plan
-    prompt = f"""You are an expert Marketing Mix Modeling data scientist. Analyze this dataset and create a strategic plan.
-
-DATA SUMMARY:
-{json.dumps(summary, indent=2, cls=CustomJSONEncoder)}
-
-IMPORTANT CONSTRAINTS:
-- You can ONLY recommend models from: Ridge MMM, Lasso MMM, XGBoost MMM, Bayesian MMM
-- Do NOT suggest other models like Random Forest, SVM, etc.
-- These are the ONLY available models in the system
-
-Based on this data (which includes spend, impressions, and clicks), please:
-1. Assess the data characteristics (size, funnel metrics like CTR/CVR, correlations, ROI)
-2. Recommend 2-3 modeling approaches from the available models:
-   - Ridge MMM: Linear with L2 regularization, handles multicollinearity well
-   - Lasso MMM: Linear with L1 regularization, performs feature selection
-   - XGBoost MMM: Non-linear, captures complex interactions and saturation
-   - Bayesian MMM: Probabilistic, provides uncertainty quantification
-3. Explain your reasoning for each recommendation
-4. Suggest the order to run them (start with most promising)
-5. Identify potential challenges
-
-Respond in JSON format:
-{{
-  "data_assessment": "your assessment of the data quality and patterns",
-  "recommended_models": ["model1", "model2", "model3"],
-  "reasoning": "detailed reasoning for these models in this order",
-  "expected_challenges": "potential issues to watch for"
-}}
-"""
+    # Prepare prompt for Groq
+    prompt = f"""You are an expert Marketing Mix Modeling agent. Analyze this dataset and recommend a modeling strategy.
+    
+    DATA SUMMARY:
+    {json.dumps(summary, indent=2, cls=CustomJSONEncoder)}
+    
+    OBJECTIVE:
+    Identify the best approach to attribute the {total_conversions} total conversions to the specific channels based on their Spend, Impressions, and Clicks activity.
+    
+    Provide:
+    1. Assessment of data sufficiency and collinearity.
+    2. Which models to run? (Select from: Ridge MMM, Lasso MMM, XGBoost MMM, Bayesian MMM).
+    
+    Respond in JSON format:
+    {{
+      "data_assessment": "analysis of volume, channels, issues",
+      "recommended_models": ["model1", "model2"],
+      "reasoning": "why these models?",
+      "expected_challenges": "issues like multicollinearity or saturation"
+    }}
+    """
     
     response = await call_groq(prompt)
     agent_decision = json.loads(response)
     
-    print(f"\n🤖 Agent's Assessment: {agent_decision['data_assessment']}")
-    print(f"🤖 Recommended Models: {agent_decision['recommended_models']}")
-    print(f"🤖 Reasoning: {agent_decision['reasoning']}")
-    print(f"🤖 Expected Challenges: {agent_decision['expected_challenges']}")
+    print(f"\n[AGENT] Assessment: {agent_decision['data_assessment']}")
+    print(f"[AGENT] Recommended Models: {agent_decision['recommended_models']}")
+    print(f"[AGENT] Reasoning: {agent_decision['reasoning']}")
+    print(f"[AGENT] Expected Challenges: {agent_decision['expected_challenges']}")
     
     return {
         "data_summary": summary,
@@ -251,8 +250,8 @@ Respond in JSON format:
 
 async def run_models_adaptively_node(state: AgenticMMMState) -> Dict[str, Any]:
     """Run only the models the agent decided to run"""
-    print("\n[AGENT STEP 2] 🔧 Running Models Based on Agent's Plan...")
-    3
+    print("\n[AGENT STEP 2] Running Models Based on Agent's Plan...")
+    
     company_id = state['company_id']
     models_to_run = state['models_to_run']
     
@@ -260,7 +259,6 @@ async def run_models_adaptively_node(state: AgenticMMMState) -> Dict[str, Any]:
     data_list = db.get_company_aggregate_data(company_id)
     df = pd.DataFrame(data_list)
     
-    # Prepare data for modeling
     # Prepare data for modeling
     # Feature Engineering: Use Spend, Impressions, and Clicks
     pivot = df.pivot_table(
@@ -271,7 +269,8 @@ async def run_models_adaptively_node(state: AgenticMMMState) -> Dict[str, Any]:
         fill_value=0
     )
     
-    y = df.groupby('date')['conversions'].sum().values
+    # y = Target Variable (Total Conversions)
+    y = df.groupby('date')['daily_conversion_target'].mean().values
     X = pivot.values
     
     # Construct feature names and mapping
@@ -313,12 +312,12 @@ async def run_models_adaptively_node(state: AgenticMMMState) -> Dict[str, Any]:
                 results['Bayesian MMM'] = result
             
             if result.get('status') == 'success':
-                print(f"    ✓ R² = {result['r2']:.3f}, RMSE = {result['rmse']:.2f}")
+                print(f"    [OK] R2 = {result['r2']:.3f}, RMSE = {result['rmse']:.2f}")
             else:
-                print(f"    ✗ Failed: {result.get('error')}")
+                print(f"    [FAIL] Failed: {result.get('error')}")
                 
         except Exception as e:
-            print(f"    ✗ Error: {e}")
+            print(f"    [ERR] Error: {e}")
             results[model_name] = {
                 'status': 'failed',
                 'error': str(e),
@@ -329,7 +328,7 @@ async def run_models_adaptively_node(state: AgenticMMMState) -> Dict[str, Any]:
 
 async def agent_evaluate_results_node(state: AgenticMMMState) -> Dict[str, Any]:
     """Agent analyzes results and decides if refinement needed"""
-    print("\n[AGENT STEP 3] 🔍 Agent Analyzing Results...")
+    print("\n[AGENT STEP 3] Agent Analyzing Results...")
     
     results = state['model_results']
     data_summary = state['data_summary']
@@ -351,50 +350,108 @@ async def agent_evaluate_results_node(state: AgenticMMMState) -> Dict[str, Any]:
                 'status': 'failed',
                 'error': res.get('error')
             }
+
+    # Calculate Advanced Insights (Saturation, Confidence)
+    advanced_insights = {}
     
-    prompt = f"""You are an expert Marketing Mix Modeling data scientist. Analyze these model results.
+    # 1. Model Confidence Score (0-100)
+    for model, res in results.items():
+        if res.get('status') == 'success':
+            score = 50 # Base (0-100)
+            if res['r2'] > 0.8: score += 20
+            if res['r2'] > 0.9: score += 10
+            if res.get('all_positive_coefs'): score += 20
+            if res.get('mape', 1) < 0.2: score += 10 # Low error
+            
+            reliability = "Exploratory 🚨"
+            if score > 80: reliability = "High Confidence ✅"
+            elif score > 60: reliability = "Directional ⚠️"
+            
+            advanced_insights[f"{model}_confidence"] = {
+                "score": min(score, 100),
+                "reliability": reliability
+            }
+
+    # 2. Saturation & Scalability (Heuristic)
+    # Based on Efficiency Index = (Contribution % / Spend %)
+    best_candidate = next((res for res in results.values() if res.get('status') == 'success'), None)
+    
+    channel_insights = {}
+    if best_candidate:
+        total_spend = sum(ch['total_spend'] for ch in best_candidate['attribution'].values())
+        total_contrib = sum(ch['estimated_conversions'] for ch in best_candidate['attribution'].values())
+        
+        for ch, data in best_candidate['attribution'].items():
+            spend_share = data['total_spend'] / total_spend if total_spend > 0 else 0
+            contrib_share = data['estimated_conversions'] / total_contrib if total_contrib > 0 else 0
+            
+            # Efficiency Index (>1 = Efficient/Scalable, <1 = Inefficient/Saturated)
+            efficiency_index = contrib_share / spend_share if spend_share > 0 else 0
+            
+            status = "Stable ⚖️"
+            insight = "Moderate ROI, predictable performance."
+            
+            if efficiency_index > 1.2: 
+                status = "Scalable 🚀"
+                insight = "High Marginal ROI. Additional spend likely to outperform."
+            elif efficiency_index < 0.8: 
+                status = "Saturated 🚫"
+                insight = "Diminishing returns detected. High spend share vs contribution."
+            
+            channel_insights[ch] = {
+                "efficiency_index": float(efficiency_index),
+                "status": status,
+                "marginal_roi_insight": insight
+            }
+    
+    advanced_insights['channel_scalability'] = channel_insights
+    
+    prompt = f"""You are an expert Marketing Mix Modeling data scientist. Analyze these results with a focus on BUDGET ALLOCATION.
     
     ORIGINAL DATA SUMMARY:
     {json.dumps(data_summary, indent=2, cls=CustomJSONEncoder)}
     
     MODEL RESULTS:
     {json.dumps(results_summary, indent=2, cls=CustomJSONEncoder)}
+
+    ADVANCED INSIGHTS (Computed):
+    {json.dumps(advanced_insights, indent=2, cls=CustomJSONEncoder)}
     
-    EVALUATION CRITERIA:
-    1. Predictive Performance (R² score, RMSE, MAPE)
-    2. Business Sanity (positive coefficients, logical attribution)
-    3. Model Interpretability (can marketers understand it?)
-    4. Statistical Robustness
-    
-    Please analyze:
-    1. Which model performed best and why? (MUST be one of the models in MODEL RESULTS)
-    2. Are there concerning patterns (negative coefficients, poor fit, overfitting)?
-    3. Do we need to refine our approach? (try different models, adjust params)
-    4. What are the business implications?
-    5. Is the current iteration ({state['iteration'] + 1}) sufficient or should we refine? (max 2 iterations)
+    TASK:
+    1. Select the best model.
+    2. Analyze VALIDITY using the "Model Confidence Score".
+    3. Generate STRATEGIC CLASSIFICATIONS for each channel (Scalable, Stable, Saturated) based on the computed insights.
     
     Respond in JSON format:
     {{
-      "best_model": "EXACT model name from MODEL RESULTS keys (e.g. 'XGBoost MMM')",
-      "performance_analysis": "detailed analysis of each model's strengths/weaknesses",
+      "best_model": "EXACT model name",
+      "model_confidence": "High/Directional/Exploratory based on score",
+      "performance_analysis": "Assessment of fit and errors",
+      "channel_classification": {{
+        "Channel Name": {{
+             "status": "Scalable 🚀", 
+             "action": "Increase Investment",
+             "reasoning": "High mROI..."
+        }}
+      }},
       "concerns": ["concern1", "concern2"],
       "needs_refinement": true/false,
-      "refinement_suggestions": "what to try differently if refinement needed",
-      "business_insights": "what this means for marketing budget allocation"
+      "refinement_suggestions": "...",
+      "business_final_summary": "Short paragraph for the CMO"
     }}
     """
     
     response = await call_groq(prompt)
     analysis = json.loads(response)
     
-    print(f"\n🤖 Best Model: {analysis['best_model']}")
-    print(f"🤖 Performance Analysis: {analysis['performance_analysis'][:200]}...")
+    print(f"\n[AGENT] Best Model: {analysis['best_model']}")
+    print(f"[AGENT] Performance Analysis: {analysis['performance_analysis'][:200]}...")
     
     if analysis['concerns']:
-        print(f"🤖 Concerns: {', '.join(analysis['concerns'])}")
+        print(f"[AGENT] Concerns: {', '.join(analysis['concerns'])}")
     
     needs_refinement = analysis['needs_refinement'] and state['iteration'] < 2
-    print(f"🤖 Needs Refinement: {needs_refinement}")
+    print(f"[AGENT] Needs Refinement: {needs_refinement}")
     
     return {
         "agent_analysis": json.dumps(analysis, cls=CustomJSONEncoder),
@@ -405,7 +462,7 @@ async def agent_evaluate_results_node(state: AgenticMMMState) -> Dict[str, Any]:
 
 async def agent_refine_approach_node(state: AgenticMMMState) -> Dict[str, Any]:
     """Agent decides on refinement strategy"""
-    print("\n[AGENT STEP 4] 🔄 Agent Planning Refinement...")
+    print("\n[AGENT STEP 4] Agent Planning Refinement...")
     
     previous_analysis = json.loads(state['agent_analysis'])
     
@@ -438,9 +495,9 @@ async def agent_refine_approach_node(state: AgenticMMMState) -> Dict[str, Any]:
     response = await call_groq(prompt)
     refinement = json.loads(response)
     
-    print(f"\n🤖 Refinement Strategy: {refinement['strategy']}")
-    print(f"🤖 New Models to Try: {refinement['new_models_to_try']}")
-    print(f"🤖 Expected Improvement: {refinement['expected_improvement']}")
+    print(f"\n[AGENT] Refinement Strategy: {refinement['strategy']}")
+    print(f"[AGENT] New Models to Try: {refinement['new_models_to_try']}")
+    print(f"[AGENT] Expected Improvement: {refinement['expected_improvement']}")
     
     return {
         "models_to_run": refinement['new_models_to_try'],
@@ -449,7 +506,7 @@ async def agent_refine_approach_node(state: AgenticMMMState) -> Dict[str, Any]:
 
 async def generate_final_recommendation_node(state: AgenticMMMState) -> Dict[str, Any]:
     """Agent generates comprehensive business recommendation"""
-    print("\n[AGENT STEP 5] 📊 Generating Final Recommendation...")
+    print("\n[AGENT STEP 5] Generating Final Recommendation...")
     
     results = state['model_results']
     analysis = json.loads(state['agent_analysis'])
@@ -495,7 +552,7 @@ Format as a clear, professional business report.
     print("\n" + "="*80)
     print("FINAL RECOMMENDATION")
     print("="*80)
-    print(response)
+    # print(response) # Muted to prevent Windows UnicodeEncodeError
     print("="*80)
     
     return {"final_recommendation": response}
@@ -515,161 +572,7 @@ def convert_to_native_types(obj):
     else:
         return obj
 
-# ============================================================================
-# MODEL IMPLEMENTATIONS
-# ============================================================================
 
-def run_ridge_mmm(X: np.ndarray, y: np.ndarray, feature_names: List[str], feature_channels: List[str], unique_channels: List[str]) -> Dict[str, Any]:
-    """Ridge regression MMM with multi-feature support"""
-    from sklearn.linear_model import Ridge
-    from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_percentage_error
-    
-    model = Ridge(alpha=1.0)
-    model.fit(X, y)
-    predictions = model.predict(X)
-    
-    # Metrics
-    r2 = r2_score(y, predictions)
-    rmse = np.sqrt(mean_squared_error(y, predictions))
-    mape = mean_absolute_percentage_error(y, predictions)
-    
-    # Feature Coefficients
-    coefs = {k: float(v) for k, v in zip(feature_names, model.coef_)}
-    
-    # Calculate Contributions (Feature Level)
-    feature_contribs = [model.coef_[i] * X[:, i].sum() for i in range(len(feature_names))]
-    total_model_contrib = sum(feature_contribs)
-    
-    # Aggregated Channel Attribution
-    attribution = {}
-    for channel in unique_channels:
-        # Sum contributions of all features belonging to this channel
-        channel_contrib = sum(feature_contribs[i] for i, f_ch in enumerate(feature_channels) if f_ch == channel)
-        
-        # Calculate Channel Spend (strictly from spend features) for ROI
-        # Find indices where channel matches AND feature name contains 'spend'
-        # Note: If no spend feature, we assume 0
-        channel_spend = sum(X[:, i].sum() for i, f_ch in enumerate(feature_channels) if f_ch == channel and 'spend' in feature_names[i].lower())
-        
-        attribution[channel] = {
-            'coefficient': 0.0, # Placeholder, as we have multiple coefs now
-            'contribution_pct': float((channel_contrib / total_model_contrib * 100) if total_model_contrib > 0 else 0),
-            'roi': float((channel_contrib / channel_spend) if channel_spend > 0 else 0),
-            'total_spend': float(channel_spend),
-            'estimated_conversions': float(channel_contrib)
-        }
-    
-    return {
-        'status': 'success',
-        'r2': float(r2),
-        'rmse': float(rmse),
-        'mape': float(mape),
-        'coefficients': coefs, # Detailed feature coefficients
-        'attribution': attribution,
-        'all_positive_coefs': all(c > -0.01 for c in coefs.values()), # Relaxed check
-        'model_type': 'ridge'
-    }
-
-def run_lasso_mmm(X: np.ndarray, y: np.ndarray, feature_names: List[str], feature_channels: List[str], unique_channels: List[str]) -> Dict[str, Any]:
-    """Lasso regression MMM with multi-feature support"""
-    from sklearn.linear_model import Lasso
-    from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_percentage_error
-    
-    model = Lasso(alpha=0.1)
-    model.fit(X, y)
-    predictions = model.predict(X)
-    
-    r2 = r2_score(y, predictions)
-    rmse = np.sqrt(mean_squared_error(y, predictions))
-    mape = mean_absolute_percentage_error(y, predictions)
-    
-    # Feature Coefficients
-    coefs = {k: float(v) for k, v in zip(feature_names, model.coef_)}
-    
-    # Calculate Contributions
-    feature_contribs = [model.coef_[i] * X[:, i].sum() for i in range(len(feature_names))]
-    total_model_contrib = sum(feature_contribs)
-    
-    attribution = {}
-    for channel in unique_channels:
-        channel_contrib = sum(feature_contribs[i] for i, f_ch in enumerate(feature_channels) if f_ch == channel)
-        channel_spend = sum(X[:, i].sum() for i, f_ch in enumerate(feature_channels) if f_ch == channel and 'spend' in feature_names[i].lower())
-        
-        attribution[channel] = {
-            'coefficient': 0.0,
-            'contribution_pct': float((channel_contrib / total_model_contrib * 100) if total_model_contrib > 0 else 0),
-            'roi': float((channel_contrib / channel_spend) if channel_spend > 0 else 0),
-            'total_spend': float(channel_spend),
-            'estimated_conversions': float(channel_contrib)
-        }
-    
-    return {
-        'status': 'success',
-        'r2': float(r2),
-        'rmse': float(rmse),
-        'mape': float(mape),
-        'coefficients': coefs,
-        'attribution': attribution,
-        'all_positive_coefs': all(c >= 0 for c in coefs.values()),
-        'model_type': 'lasso'
-    }
-
-def run_xgboost_mmm(X: np.ndarray, y: np.ndarray, feature_names: List[str], feature_channels: List[str], unique_channels: List[str]) -> Dict[str, Any]:
-    """XGBoost MMM with multi-feature support"""
-    from xgboost import XGBRegressor
-    from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_percentage_error
-    
-    model = XGBRegressor(n_estimators=100, max_depth=3, learning_rate=0.1, random_state=42)
-    model.fit(X, y)
-    predictions = model.predict(X)
-    
-    r2 = r2_score(y, predictions)
-    rmse = np.sqrt(mean_squared_error(y, predictions))
-    mape = mean_absolute_percentage_error(y, predictions)
-    
-    importance = {k: float(v) for k, v in zip(feature_names, model.feature_importances_)}
-    total_importance = sum(importance.values())
-    
-    # For XGBoost, we approximate contribution via Feature Importance * Total Sales
-    # Then split by channel
-    
-    attribution = {}
-    for channel in unique_channels:
-        # Sum importance of features for this channel
-        channel_importance = sum(importance[feat] for i, feat in enumerate(feature_names) if feature_channels[i] == channel)
-        
-        # Estimate contribution: (Channel Importance / Total Importance) * Total Sales
-        channel_contrib = (channel_importance / total_importance * y.sum()) if total_importance > 0 else 0
-        
-        # Calculate Spend
-        channel_spend = sum(X[:, i].sum() for i, f_ch in enumerate(feature_channels) if f_ch == channel and 'spend' in feature_names[i].lower())
-        
-        attribution[channel] = {
-            'coefficient': float(channel_importance), # Store importance as coef
-            'contribution_pct': float((channel_importance / total_importance * 100) if total_importance > 0 else 0),
-            'roi': float((channel_contrib / channel_spend) if channel_spend > 0 else 0),
-            'total_spend': float(channel_spend),
-            'estimated_conversions': float(channel_contrib)
-        }
-    
-    return {
-        'status': 'success',
-        'r2': float(r2),
-        'rmse': float(rmse),
-        'mape': float(mape),
-        'coefficients': importance,
-        'attribution': attribution,
-        'all_positive_coefs': True,
-        'model_type': 'xgboost'
-    }
-
-def run_bayesian_mmm(X: np.ndarray, y: np.ndarray, feature_names: List[str], feature_channels: List[str], unique_channels: List[str]) -> Dict[str, Any]:
-    """Bayesian MMM (simplified - uses Ridge as proxy)"""
-    # In production, implement full Bayesian with PyMC or Stan
-    result = run_ridge_mmm(X, y, feature_names, feature_channels, unique_channels)
-    result['model_type'] = 'bayesian'
-    result['note'] = 'Simplified Bayesian using Ridge proxy'
-    return result
 
 # ============================================================================
 # DECISION FUNCTION
@@ -678,10 +581,10 @@ def run_bayesian_mmm(X: np.ndarray, y: np.ndarray, feature_names: List[str], fea
 def should_refine(state: AgenticMMMState) -> Literal["refine", "finalize"]:
     """Decision: should we refine or finalize?"""
     if state.get('needs_refinement', False):
-        print("\n🤖 Agent Decision: REFINE approach")
+        print("\n[AGENT] Decision: REFINE approach")
         return "refine"
     else:
-        print("\n🤖 Agent Decision: FINALIZE results")
+        print("\n[AGENT] Decision: FINALIZE results")
         return "finalize"
 
 # ============================================================================
@@ -781,6 +684,22 @@ async def run_agentic_mmm_analysis(company_id: int) -> Dict[str, Any]:
                 is_active=True
             ).update({'is_active': False})
             
+            # Enrich ROI metrics with agent classifications
+            enriched_roi_metrics = best_result.get('attribution', {}).copy()
+            try:
+                if isinstance(final_state['agent_analysis'], str):
+                    agent_analysis = json.loads(final_state['agent_analysis'])
+                else:
+                    agent_analysis = final_state['agent_analysis']
+                    
+                classifications = agent_analysis.get('channel_classification', {})
+                
+                for ch, data in enriched_roi_metrics.items():
+                    if ch in classifications:
+                        data.update(classifications[ch])
+            except Exception as e:
+                print(f"Warning: Could not enrich ROI metrics: {e}")
+
             # Save new model
             model = MMMModel(
                 company_id=company_id,
@@ -792,7 +711,7 @@ async def run_agentic_mmm_analysis(company_id: int) -> Dict[str, Any]:
                 mape=best_result['mape'],
                 coefficients=best_result.get('coefficients'),
                 attribution=best_result.get('attribution'),
-                roi_metrics=best_result.get('attribution'),
+                roi_metrics=enriched_roi_metrics,
                 selected_by='ai_agent',
                 selection_reason=final_state['agent_plan'],
                 is_active=True

@@ -1,0 +1,86 @@
+INFO:     Will watch for changes in these directories: ['C:\\Users\\HimanshuShukla\\MMM-System\\api']
+INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+INFO:     Started reloader process [5516] using WatchFiles
+INFO:     Started server process [30908]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.
+C:\Users\HimanshuShukla\AppData\Local\Programs\Python\Python311\Lib\site-packages\sklearn\linear_model\_coordinate_descent.py:678: ConvergenceWarning: Objective did not converge. You might want to increase the number of iterations, check the scale of the features or consider increasing regularisation. Duality gap: 2.073e+03, tolerance: 4.344e+02
+  model = cd_fast.enet_coordinate_descent(
+Traceback (most recent call last):
+  File "C:\Users\HimanshuShukla\MMM-System\api\main.py", line 399, in run_agentic_mmm
+    result = await run_agentic_mmm_analysis(company_id)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\HimanshuShukla\MMM-System\api\..\agents\mmm_orchestrator.py", line 802, in run_agentic_mmm_analysis
+    print(f"\u2713 Model saved to database (ID: {model.id})")
+  File "C:\Users\HimanshuShukla\AppData\Local\Programs\Python\Python311\Lib\encodings\cp1252.py", line 19, in encode
+    return codecs.charmap_encode(input,self.errors,encoding_table)[0]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+UnicodeEncodeError: 'charmap' codec can't encode character '\u2713' in position 0: character maps to <undefined>
+Resolved Database URL: sqlite:///C:\Users\HimanshuShukla\MMM-System\mmm_system.db
+API STARTUP - DB URL: sqlite:///C:\Users\HimanshuShukla\MMM-System\mmm_system.db
+API STARTUP - DB URL: sqlite:///C:\Users\HimanshuShukla\MMM-System\mmm_system.db
+REQUEST RECEIVED: Running Agentic MMM for company 1
+================================================================================
+STARTING AGENTIC MMM ANALYSIS
+================================================================================
+
+[AGENT STEP 1] Analyzing Data from Database...
+
+[AGENT] Assessment: The dataset contains 731 daily observations across 5 marketing channels, with a total spend of approximately $10 million and 158,351 conversions. The data includes spend, impressions, and clicks for each channel, which is sufficient for running marketing mix models. However, the correlations between channels are relatively low to moderate, which may indicate some level of multicollinearity. Specifically, the highest correlation is between Affiliate and Meta (0.135), and the lowest is between YouTube and Affiliate (0.051).
+[AGENT] Recommended Models: ['Ridge MMM', 'Bayesian MMM']
+[AGENT] Reasoning: Ridge MMM is recommended due to its ability to handle multicollinearity by applying L2 regularization, which can reduce the impact of correlated features. Bayesian MMM is also suitable as it can account for uncertainty in the data and provide a more robust estimation of channel effects. Both models can provide a more nuanced understanding of the relationships between channels and conversions.
+[AGENT] Expected Challenges: Multicollinearity may still pose a challenge, particularly if the correlations between channels are strong. Additionally, the dataset may suffer from saturation, where the relationships between spend and conversions become non-linear. To address these challenges, it may be necessary to consider data transformations, such as log-transformation of spend and impressions, or to use techniques like feature engineering to reduce dimensionality and improve model interpretability.
+
+[AGENT STEP 2] Running Models Based on Agent's Plan...
+
+  Running Ridge MMM...
+    [OK] R2 = 0.969, RMSE = 13.52
+
+  Running Bayesian MMM...
+    [OK] R2 = 0.969, RMSE = 13.52
+
+[AGENT STEP 3] Agent Analyzing Results...
+
+[AGENT] Best Model: Ridge MMM
+[AGENT] Performance Analysis: Both Ridge MMM and Bayesian MMM have the same performance metrics, with an R▓ score of 0.9692561945037744, RMSE of 13.516138209261479, and MAPE of 0.049431705824875834. This suggests that both models ...
+[AGENT] Concerns: Negative coefficients for some channels (e.g., Google_Display_clicks) which may not be desirable in a marketing context, Some coefficients are very close to zero, which may indicate that those variables are not significant in the model
+[AGENT] Needs Refinement: True
+
+[AGENT] Decision: REFINE approach
+
+[AGENT STEP 4] Agent Planning Refinement...
+
+[AGENT] Refinement Strategy: We will try Lasso MMM to handle the negative coefficients and variable selection issues, and XGBoost MMM to explore the potential of ensemble methods in improving the model's performance and interpretability. Lasso regression is likely to set some coefficients to zero, which can help in selecting the most relevant variables. XGBoost MMM, on the other hand, can learn complex interactions between variables and potentially improve the model's predictive performance.
+[AGENT] New Models to Try: ['Lasso MMM', 'XGBoost MMM']
+[AGENT] Expected Improvement: We expect the Lasso MMM to address the issue of negative coefficients and provide a more interpretable model by setting non-significant coefficients to zero. The XGBoost MMM is expected to improve the model's predictive performance by capturing non-linear relationships and interactions between variables. Overall, this refinement iteration aims to improve the model's interpretability, performance, and business insights, ultimately leading to better marketing budget allocation decisions.
+
+[AGENT STEP 2] Running Models Based on Agent's Plan...
+
+  Running Lasso MMM...
+    [OK] R2 = 0.969, RMSE = 13.52
+
+  Running XGBoost MMM...
+    [OK] R2 = 0.984, RMSE = 9.67
+
+[AGENT STEP 3] Agent Analyzing Results...
+
+[AGENT] Best Model: XGBoost MMM
+[AGENT] Performance Analysis: The XGBoost MMM model outperformed the Lasso MMM model with a higher R▓ score (0.9842531652764792 vs 0.9692561618267315), lower RMSE (9.673206225062042 vs 13.516145392290783), and lower MAPE (0.035940...
+[AGENT] Concerns: Lasso MMM model has negative coefficients for some channels, Lasso MMM model has a lower R▓ score and higher RMSE and MAPE compared to XGBoost MMM
+[AGENT] Needs Refinement: False
+
+[AGENT] Decision: FINALIZE results
+
+[AGENT STEP 5] Generating Final Recommendation...
+
+================================================================================
+FINAL RECOMMENDATION
+================================================================================
+================================================================================
+
+================================================================================
+AGENTIC WORKFLOW COMPLETE
+================================================================================
+Best Model: XGBoost MMM
+Total Iterations: 2
+INFO:     127.0.0.1:60027 - "POST /api/mmm/run-agentic HTTP/1.1" 500 Internal Server Error
